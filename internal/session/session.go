@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -61,21 +62,18 @@ type SIPState struct {
 type MediaState struct {
 	LocalRTP  RTPEndpoint
 	RemoteRTP RTPEndpoint
+	RTPSocket *net.UDPConn
 	Encoder   media.Encoder
 	Decoder   media.Decoder
 	RTP       *media.RTPPipeline
 	SRTP      *media.SRTPPipeline
 }
 
-type PipelineState struct {
-	Ctx    context.Context
-	Cancel context.CancelFunc
-
-	// Bounded queues are placeholders for the final pipeline threading model.
-	BrowserPCMIn chan []byte
-	OutboundRTP  chan []byte
-	InboundPCM   chan []byte
-	SignalOut    chan []byte
+type SessionPipelines struct {
+	Lifecycle media.Lifecycle
+	Uplink    *media.UplinkPipeline
+	Downlink  *media.DownlinkPipeline
+	SignalOut chan []byte
 }
 
 type Session struct {
@@ -84,7 +82,9 @@ type Session struct {
 	Browser   BrowserEndpoint
 	SIP       SIPState
 	Media     MediaState
-	Pipeline  PipelineState
+	Pipelines SessionPipelines
+	CallState string
+	Reason    string
 	Muted     bool
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -121,13 +121,12 @@ func (m *Manager) Create(sessionID string, cfg SessionConfig, browser BrowserEnd
 		SessionID: sessionID,
 		Config:    cfg,
 		Browser:   browser,
-		Pipeline: PipelineState{
-			Ctx:          ctx,
-			Cancel:       cancel,
-			BrowserPCMIn: make(chan []byte, 64),
-			OutboundRTP:  make(chan []byte, 64),
-			InboundPCM:   make(chan []byte, 64),
-			SignalOut:    make(chan []byte, 32),
+		CallState: "idle",
+		Pipelines: SessionPipelines{
+			Lifecycle: media.NewLifecycle(ctx, cancel),
+			Uplink:    media.NewUplinkPipeline(),
+			Downlink:  media.NewDownlinkPipeline(),
+			SignalOut: make(chan []byte, 32),
 		},
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -143,6 +142,68 @@ func (m *Manager) Get(sessionID string) (*Session, bool) {
 	defer m.mu.RUnlock()
 	s, ok := m.sessions[sessionID]
 	return s, ok
+}
+
+func (m *Manager) Update(sessionID string, fn func(*Session)) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	fn(s)
+	s.UpdatedAt = time.Now().UTC()
+	return true
+}
+
+func (m *Manager) SetCallState(sessionID, state, reason string) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.CallState = state
+		s.Reason = reason
+	})
+}
+
+func (m *Manager) SetMuted(sessionID string, muted bool) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.Muted = muted
+	})
+}
+
+func (m *Manager) SetLocalRTP(sessionID string, endpoint RTPEndpoint, sock *net.UDPConn) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.Media.LocalRTP = endpoint
+		s.Media.RTPSocket = sock
+	})
+}
+
+func (m *Manager) SetRemoteRTP(sessionID string, endpoint RTPEndpoint) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.Media.RemoteRTP = endpoint
+	})
+}
+
+func (m *Manager) SetSIPClient(sessionID string, client *sip.Client) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.SIP.Client = client
+	})
+}
+
+func (m *Manager) SetCallID(sessionID, callID string) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.SIP.CallID = callID
+	})
+}
+
+func (m *Manager) Snapshot(sessionID string) (Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		return Session{}, false
+	}
+	return *s, true
 }
 
 func (m *Manager) BindCallID(sessionID, callID string) error {
@@ -176,6 +237,12 @@ func (m *Manager) Delete(sessionID string) {
 	m.mu.Lock()
 	s, ok := m.sessions[sessionID]
 	if ok {
+		if s.Media.RTPSocket != nil {
+			_ = s.Media.RTPSocket.Close()
+		}
+		if s.SIP.Client != nil {
+			_ = s.SIP.Client.Stop()
+		}
 		delete(m.sessions, sessionID)
 		for callID, sid := range m.callIDToSession {
 			if sid == sessionID {
@@ -185,7 +252,7 @@ func (m *Manager) Delete(sessionID string) {
 	}
 	m.mu.Unlock()
 
-	if ok && s.Pipeline.Cancel != nil {
-		s.Pipeline.Cancel()
+	if ok && s.Pipelines.Lifecycle.Cancel != nil {
+		s.Pipelines.Lifecycle.Cancel()
 	}
 }

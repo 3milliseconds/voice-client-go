@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+
+	"voice-client-go/internal/session"
 )
 
 type Config struct {
@@ -16,6 +18,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	if cfg.Logger == nil {
 		return nil, errors.New("logger is required")
 	}
+	sessions := session.NewManager()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -24,7 +27,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	mux.Handle("/ws", wsHandler(cfg.Logger))
+	mux.Handle("/ws", wsHandler(cfg.Logger, sessions))
 
 	if cfg.StaticDir != "" {
 		cfg.Logger.Info("serving static assets from filesystem", "path", cfg.StaticDir)

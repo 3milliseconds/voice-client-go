@@ -51,9 +51,16 @@ type Session struct {
     Browser   BrowserEndpoint
     SIP       SIPState
     Media     MediaState
-    Pipeline  PipelineState
+    Pipelines SessionPipelines
     CallState CallState
     Muted     bool
+}
+
+type SessionPipelines struct {
+    Lifecycle media.Lifecycle
+    Uplink    *media.UplinkPipeline
+    Downlink  *media.DownlinkPipeline
+    SignalOut chan []byte
 }
 
 type SessionManager struct {
@@ -86,7 +93,10 @@ type SessionManager struct {
 - Lifecycle control:
   - per-session context/cancel func
   - worker wait group
-  - bounded channels used by media/signaling pipeline
+  - separate media pipelines:
+    - `Uplink` (browser -> backend -> RTP): `BrowserPCMIn`, `OutboundRTP`
+    - `Downlink` (RTP -> backend -> browser): `InboundRTP`, `BrowserPCMOut`
+  - signaling queue used by WS write path (`SignalOut`)
 
 ### Routing Indexes
 - Primary index: `session_id -> Session` for all WebSocket-originated events.
@@ -289,10 +299,9 @@ Other client messages:
   - `rtp-write`: transmits encoded RTP/SRTP to SIP peer.
   - `session-supervisor`: waits on context cancellation and orchestrates teardown.
 - Queue topology:
-  - browser audio queue: WS binary -> encoder queue
-  - outbound RTP queue: packetizer -> RTP transport
-  - inbound PCM queue: decoder -> WS writer
-  - signaling queue: SIP events -> WS writer JSON path
+  - uplink pipeline: WS binary -> `Uplink.BrowserPCMIn` -> encoder/packetizer -> `Uplink.OutboundRTP` -> RTP transport
+  - downlink pipeline: RTP transport -> `Downlink.InboundRTP` -> depacketizer/decoder -> `Downlink.BrowserPCMOut` -> WS binary writer
+  - signaling queue: SIP events -> `SignalOut` -> WS JSON writer
 - Backpressure policy (required):
   - bounded queues with drop-oldest strategy for stale audio frames
   - signaling messages should be lossless when possible; fail session on persistent write failure
