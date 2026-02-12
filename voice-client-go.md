@@ -124,7 +124,7 @@ Each user is identified by a UUID (generated client-side, passed in `connect` me
 // Browser -> Server: Connect and configure session (MUST be first message)
 {
   "type": "connect",
-  "user_id": "550e8400-e29b-41d4-a716-446655440000",
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
   "config": {
     "sip": {
       "server_ip": "208.69.29.54",
@@ -152,7 +152,7 @@ Each user is identified by a UUID (generated client-side, passed in `connect` me
 // Browser -> Server: Connect with UDP/RTP (insecure mode)
 {
   "type": "connect",
-  "user_id": "550e8400-e29b-41d4-a716-446655440000",
+  "session_id": "550e8400-e29b-41d4-a716-446655440000",
   "config": {
     "sip": {
       "server_ip": "192.168.1.100",
@@ -172,7 +172,7 @@ Each user is identified by a UUID (generated client-side, passed in `connect` me
 }
 
 // Server -> Browser: Connection acknowledged
-{"type": "connected", "user_id": "550e8400-e29b-41d4-a716-446655440000"}
+{"type": "connected", "session_id": "550e8400-e29b-41d4-a716-446655440000"}
 
 // Browser -> Server: Initiate call
 {"type": "call", "number": "+18005551234"}
@@ -204,8 +204,8 @@ Frame size: 160 samples × 2 bytes = 320 bytes (20ms of audio)
 
 **Multi-User Session Management**
 - Each WebSocket connection = one user session
-- User identified by `user_id` (UUID) in `connect` message
-- Server maintains in-memory map: `user_id -> Session`
+- User identified by `session_id` (UUID) in `connect` message
+- Server maintains in-memory map: `session_id -> Session`
 - Session holds: SIP client, RTP/SRTP session, call state, config
 - Session destroyed on WebSocket disconnect
 - No persistence - all state lost on server restart
@@ -300,7 +300,7 @@ This allows:
 1. Initialize Go module and add dependencies (`sipgo`, `pion/srtp`, `pion/rtp`, `websocket`).
 2. Implement static file embedding with `//go:embed` and optional filesystem fallback.
 3. Implement HTTP server to serve static files (embedded or from `--static` path).
-4. Implement session manager (in-memory map of `user_id -> Session`).
+4. Implement session manager (in-memory map of `session_id -> Session`).
 5. Implement WebSocket endpoint with `connect` message parsing and session creation.
 6. Implement TLS configuration with mTLS support (certs from PEM strings), enforcing TLS 1.2.
 7. Implement UDP transport option for non-secure mode.
@@ -336,7 +336,7 @@ This allows:
 - Mute/unmute toggle
 - DTMF keypad
 - Volume indicator
-- User ID display (auto-generated UUID, stored in localStorage)
+- Session ID display (auto-generated UUID, stored in localStorage)
 
 **Testing Plan**
 - WebSocket connection establishment.
@@ -358,4 +358,3 @@ go get github.com/coder/websocket
 
 **Next Step**
 Proceed to implementation.
-

@@ -18,6 +18,12 @@
       <span id="session-badge" class="session-badge"></span>
     </header>
 
+    <!-- Error Toast -->
+    <div id="error-toast" class="error-toast">
+      <span id="error-message"></span>
+      <button class="dismiss" id="error-dismiss">&times;</button>
+    </div>
+
     <!-- ═══ Config Section ═══ -->
     <section id="config-section">
       <!-- SIP Settings -->
@@ -115,12 +121,6 @@
 
     <!-- ═══ Call Section ═══ -->
     <section id="call-section" hidden>
-      <!-- Error Toast -->
-      <div id="error-toast" class="error-toast">
-        <span id="error-message"></span>
-        <button class="dismiss" id="error-dismiss">&times;</button>
-      </div>
-
       <!-- Status Bar -->
       <div class="status-bar">
         <span id="status-dot" class="status-dot idle"></span>

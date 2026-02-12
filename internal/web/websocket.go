@@ -1,6 +1,9 @@
 package web
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"voice-client-go/internal/media"
 	"voice-client-go/internal/session"
 	"voice-client-go/internal/sip"
 )
@@ -20,20 +24,22 @@ const (
 	callStateRinging   = "ringing"
 	callStateConnected = "connected"
 	callStateEnded     = "ended"
+
+	pcmFrameBytes = 320
 )
 
-var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var (
+	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	e164Pattern = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
+)
 
 type incomingMessage struct {
-	Type      string                 `json:"type"`
-	SessionID string                 `json:"session_id,omitempty"`
-	Config    session.SessionConfig  `json:"config,omitempty"`
-	Number    string                 `json:"number,omitempty"`
-	Digit     string                 `json:"digit,omitempty"`
-	Enabled   bool                   `json:"enabled,omitempty"`
-	RTPIP     string                 `json:"rtp_ip,omitempty"`
-	RTPPort   int                    `json:"rtp_port,omitempty"`
-	Meta      map[string]interface{} `json:"meta,omitempty"`
+	Type      string                `json:"type"`
+	SessionID string                `json:"session_id,omitempty"`
+	Config    session.SessionConfig `json:"config,omitempty"`
+	Number    string                `json:"number,omitempty"`
+	Digit     string                `json:"digit,omitempty"`
+	Enabled   bool                  `json:"enabled,omitempty"`
 }
 
 type connectedMessage struct {
@@ -63,6 +69,12 @@ func wsHandler(logger *slog.Logger, sessions *session.Manager) http.Handler {
 		defer conn.Close()
 
 		var active *session.Session
+		defer func() {
+			if active != nil {
+				_ = sessions.SetCallState(active.SessionID, callStateEnded, "session disconnected")
+				sessions.Delete(active.SessionID)
+			}
+		}()
 
 		for {
 			opcode, payload, err := conn.ReadMessage()
@@ -70,7 +82,7 @@ func wsHandler(logger *slog.Logger, sessions *session.Manager) http.Handler {
 				if !errors.Is(err, errWebSocketClosed) {
 					logger.Info("websocket closed", "remote", r.RemoteAddr, "error", err)
 				}
-				break
+				return
 			}
 
 			switch opcode {
@@ -86,7 +98,6 @@ func wsHandler(logger *slog.Logger, sessions *session.Manager) http.Handler {
 						_ = writeJSON(conn, errorMessage{Type: "error", Message: "first message must be connect"})
 						continue
 					}
-
 					active, err = handleConnect(logger, sessions, conn, r.RemoteAddr, msg)
 					if err != nil {
 						_ = writeJSON(conn, errorMessage{Type: "error", Message: err.Error()})
@@ -96,14 +107,29 @@ func wsHandler(logger *slog.Logger, sessions *session.Manager) http.Handler {
 				}
 
 				if msg.Type == "connect" {
-					enqueueSignal(active.Pipelines.SignalOut, errorMessage{Type: "error", Message: "already connected"})
+					_ = enqueueSignal(active.Pipelines.Lifecycle.Ctx, active.Pipelines.SignalOut, errorMessage{
+						Type:    "error",
+						Message: "already connected",
+					})
 					continue
 				}
 
-				handleSignaling(logger, sessions, active, msg)
+				if err := handleSignaling(logger, sessions, active, msg); err != nil {
+					_ = enqueueSignal(active.Pipelines.Lifecycle.Ctx, active.Pipelines.SignalOut, errorMessage{
+						Type:    "error",
+						Message: err.Error(),
+					})
+				}
 
 			case wsOpBinary:
 				if active == nil {
+					continue
+				}
+				if len(payload) != pcmFrameBytes {
+					_ = enqueueSignal(active.Pipelines.Lifecycle.Ctx, active.Pipelines.SignalOut, errorMessage{
+						Type:    "error",
+						Message: "invalid audio frame size: expected 320 bytes",
+					})
 					continue
 				}
 				if !canAcceptAudio(sessions, active.SessionID) {
@@ -112,11 +138,6 @@ func wsHandler(logger *slog.Logger, sessions *session.Manager) http.Handler {
 				frame := append([]byte(nil), payload...)
 				enqueueDropOldest(active.Pipelines.Uplink.BrowserPCMIn, frame)
 			}
-		}
-
-		if active != nil {
-			_ = sessions.SetCallState(active.SessionID, callStateEnded, "session disconnected")
-			sessions.Delete(active.SessionID)
 		}
 	})
 }
@@ -146,13 +167,28 @@ func handleConnect(
 		return nil, err
 	}
 
-	// Initialize SIP placeholder from the connect message.
+	tlsCfg, err := buildSIPTLSConfig(msg.Config)
+	if err != nil {
+		sessions.Delete(msg.SessionID)
+		return nil, err
+	}
+
 	sipClient := sip.NewClient(sip.Config{
 		ServerIP:   msg.Config.SIP.ServerIP,
 		ServerPort: msg.Config.SIP.ServerPort,
 		Transport:  msg.Config.SIP.Transport,
 		LocalIP:    msg.Config.SIP.LocalIP,
+		FromNumber: msg.Config.SIP.FromNumber,
 		UseMTLS:    msg.Config.TLS.UseMTLS,
+		TLSConfig:  tlsCfg,
+	})
+	sipClient.SetOnRemoteBye(func() {
+		_ = sessions.SetCallState(msg.SessionID, callStateEnded, "remote hangup")
+		_ = enqueueSignal(s.Pipelines.Lifecycle.Ctx, s.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: "remote hangup",
+		})
 	})
 	if err := sipClient.Start(); err != nil {
 		sessions.Delete(msg.SessionID)
@@ -161,91 +197,99 @@ func handleConnect(
 	sessions.SetSIPClient(msg.SessionID, sipClient)
 
 	// Reserve a local RTP socket and store its bound port.
-	if sock, endpoint, err := allocateLocalRTP(msg.Config.Media.LocalIP); err == nil {
-		sessions.SetLocalRTP(msg.SessionID, endpoint, sock)
-	} else {
-		logger.Warn("unable to allocate local RTP socket", "session_id", msg.SessionID, "error", err)
+	sock, endpoint, err := allocateLocalRTP(msg.Config.Media.LocalIP)
+	if err != nil {
+		sessions.Delete(msg.SessionID)
+		return nil, fmt.Errorf("failed to allocate local rtp socket: %w", err)
 	}
+	sessions.SetLocalRTP(msg.SessionID, endpoint, sock)
 
-	// Optional remote RTP endpoint override (useful for local bridge tests).
-	if msg.RTPPort > 0 && msg.RTPIP != "" {
-		sessions.SetRemoteRTP(msg.SessionID, session.RTPEndpoint{IP: msg.RTPIP, Port: msg.RTPPort})
-	}
+	codec, _ := media.ParseCodec(msg.Config.Media.Codecs[0])
+	payloadType, _ := media.PayloadTypeForCodec(codec)
+	g711, _ := media.NewG711Codec(codec)
+	rtpPipeline := media.NewRTPPipeline(endpoint.IP, endpoint.Port, payloadType)
+	sessions.SetMediaStack(
+		msg.SessionID,
+		codec,
+		payloadType,
+		uint8(msg.Config.Media.DTMFPayloadType),
+		g711,
+		g711,
+		rtpPipeline,
+	)
+	sessions.SetSRTP(msg.SessionID, strings.EqualFold(msg.Config.Media.SRTPMode, "mandatory"), nil, nil)
 
-	go wsWriteLoop(logger, conn, s)
-	go uplinkLoop(logger, s)
-	go downlinkLoop(logger, s)
-	if s.Media.RTPSocket != nil {
-		go rtpReadLoop(logger, s)
-	}
+	go wsWriteLoop(logger, conn, sessions, msg.SessionID)
+	go uplinkLoop(logger, sessions, msg.SessionID)
+	go downlinkLoop(logger, sessions, msg.SessionID)
+	go rtpReadLoop(logger, sessions, msg.SessionID)
 
-	enqueueSignal(s.Pipelines.SignalOut, connectedMessage{
+	if err := enqueueSignal(s.Pipelines.Lifecycle.Ctx, s.Pipelines.SignalOut, connectedMessage{
 		Type:      "connected",
 		SessionID: s.SessionID,
-	})
-	enqueueSignal(s.Pipelines.SignalOut, stateMessage{
+	}); err != nil {
+		sessions.Delete(msg.SessionID)
+		return nil, err
+	}
+	if err := enqueueSignal(s.Pipelines.Lifecycle.Ctx, s.Pipelines.SignalOut, stateMessage{
 		Type:  "state",
 		State: callStateIdle,
-	})
+	}); err != nil {
+		sessions.Delete(msg.SessionID)
+		return nil, err
+	}
 
 	logger.Info(
 		"session connected",
 		"session_id", s.SessionID,
 		"remote_ip", remote.ip,
 		"remote_port", remote.port,
-		"local_rtp_port", s.Media.LocalRTP.Port,
+		"local_rtp_port", endpoint.Port,
 		"sip_transport", s.Config.SIP.Transport,
 		"srtp_mode", s.Config.Media.SRTPMode,
 	)
 	return s, nil
 }
 
-func handleSignaling(logger *slog.Logger, sessions *session.Manager, s *session.Session, msg incomingMessage) {
+func handleSignaling(logger *slog.Logger, sessions *session.Manager, s *session.Session, msg incomingMessage) error {
 	switch msg.Type {
 	case "call":
 		number := strings.TrimSpace(msg.Number)
-		if number == "" {
-			enqueueSignal(s.Pipelines.SignalOut, errorMessage{Type: "error", Message: "call number is required"})
-			return
+		if !e164Pattern.MatchString(number) {
+			return errors.New("call number must be E.164")
+		}
+		snap, ok := sessions.Snapshot(s.SessionID)
+		if !ok {
+			return errors.New("session disappeared")
+		}
+		if snap.CallState == callStateConnected || snap.CallState == callStateRinging {
+			return errors.New("call already in progress")
 		}
 
-		callID := generateCallID(s.SessionID)
-		sessions.SetCallID(s.SessionID, callID)
-		if err := sessions.BindCallID(s.SessionID, callID); err != nil {
-			enqueueSignal(s.Pipelines.SignalOut, errorMessage{Type: "error", Message: "failed to bind call routing"})
-			return
-		}
-
-		sessions.SetCallState(s.SessionID, callStateRinging, "dialing "+number)
-		enqueueSignal(s.Pipelines.SignalOut, stateMessage{
+		_ = sessions.SetCallState(s.SessionID, callStateRinging, "dialing")
+		if err := enqueueSignal(s.Pipelines.Lifecycle.Ctx, s.Pipelines.SignalOut, stateMessage{
 			Type:   "state",
 			State:  callStateRinging,
 			Reason: "dialing",
-		})
+		}); err != nil {
+			return err
+		}
 
-		// Simulated connect transition for frontend and pipeline testing.
-		go func() {
-			timer := time.NewTimer(750 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-s.Pipelines.Lifecycle.Ctx.Done():
-				return
-			case <-timer.C:
-				snap, ok := sessions.Snapshot(s.SessionID)
-				if !ok || snap.CallState != callStateRinging {
-					return
-				}
-				sessions.SetCallState(s.SessionID, callStateConnected, "")
-				enqueueSignal(s.Pipelines.SignalOut, stateMessage{
-					Type:  "state",
-					State: callStateConnected,
-				})
-			}
-		}()
+		go placeCall(logger, sessions, s.SessionID, number)
+		return nil
 
 	case "hangup":
-		sessions.SetCallState(s.SessionID, callStateEnded, "hangup requested")
-		enqueueSignal(s.Pipelines.SignalOut, stateMessage{
+		snap, ok := sessions.Snapshot(s.SessionID)
+		if !ok {
+			return errors.New("session disappeared")
+		}
+		if snap.SIP.Client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			_ = snap.SIP.Client.Bye(ctx)
+			cancel()
+		}
+		_ = sessions.SetCallState(s.SessionID, callStateEnded, "hangup requested")
+		return enqueueSignal(s.Pipelines.Lifecycle.Ctx, s.Pipelines.SignalOut, stateMessage{
 			Type:   "state",
 			State:  callStateEnded,
 			Reason: "hangup requested",
@@ -253,99 +297,270 @@ func handleSignaling(logger *slog.Logger, sessions *session.Manager, s *session.
 
 	case "dtmf":
 		if msg.Digit == "" {
-			enqueueSignal(s.Pipelines.SignalOut, errorMessage{Type: "error", Message: "dtmf digit is required"})
-			return
+			return errors.New("dtmf digit is required")
 		}
 		logger.Info("dtmf received", "session_id", s.SessionID, "digit", msg.Digit)
+		return nil
 
 	case "mute":
 		sessions.SetMuted(s.SessionID, msg.Enabled)
 		logger.Info("mute updated", "session_id", s.SessionID, "enabled", msg.Enabled)
-
-	default:
-		enqueueSignal(s.Pipelines.SignalOut, errorMessage{
-			Type:    "error",
-			Message: "unsupported message type: " + msg.Type,
-		})
+		return nil
 	}
+	return fmt.Errorf("unsupported message type: %s", msg.Type)
 }
 
-func wsWriteLoop(logger *slog.Logger, conn *wsConn, s *session.Session) {
-	ctx := s.Pipelines.Lifecycle.Ctx
+func placeCall(logger *slog.Logger, sessions *session.Manager, sessionID, number string) {
+	snap, ok := sessions.Snapshot(sessionID)
+	if !ok {
+		return
+	}
+
+	offer, localSDES, err := sip.BuildOffer(
+		snap.Config.Media.LocalIP,
+		snap.Media.LocalRTP.Port,
+		snap.Media.Codec,
+		snap.Config.Media.SRTPMode,
+	)
+	if err != nil {
+		_ = sessions.SetCallState(sessionID, callStateEnded, err.Error())
+		_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: err.Error(),
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	if snap.SIP.Client == nil {
+		_ = sessions.SetCallState(sessionID, callStateEnded, "sip client unavailable")
+		return
+	}
+	result, err := snap.SIP.Client.Invite(ctx, number, offer)
+	if err != nil {
+		_ = sessions.SetCallState(sessionID, callStateEnded, err.Error())
+		_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: err.Error(),
+		})
+		return
+	}
+
+	sessions.SetCallID(sessionID, result.CallID)
+	_ = sessions.BindCallID(sessionID, result.CallID)
+
+	sessions.SetRemoteRTP(sessionID, session.RTPEndpoint{
+		IP:   result.RemoteSDP.RemoteIP,
+		Port: result.RemoteSDP.RemotePort,
+	})
+
+	_ = sessions.Update(sessionID, func(ss *session.Session) {
+		ss.Media.PayloadType = result.RemoteSDP.PayloadType
+		ss.Media.DTMFPayloadType = result.RemoteSDP.DTMFPayloadType
+		ss.Media.Codec = result.RemoteSDP.Codec
+		if ss.Media.RTP != nil {
+			ss.Media.RTP.PayloadType = result.RemoteSDP.PayloadType
+			ss.Media.RTP.SetRemote(result.RemoteSDP.RemoteIP, result.RemoteSDP.RemotePort)
+		}
+	})
+
+	if strings.EqualFold(snap.Config.Media.SRTPMode, "mandatory") {
+		if localSDES == nil || result.RemoteSDES == nil {
+			_ = sessions.SetCallState(sessionID, callStateEnded, "srtp negotiation failed")
+			_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+				Type:   "state",
+				State:  callStateEnded,
+				Reason: "srtp negotiation failed",
+			})
+			return
+		}
+		srtpPipeline, err := media.NewSRTPPipeline(*localSDES, *result.RemoteSDES)
+		if err != nil {
+			_ = sessions.SetCallState(sessionID, callStateEnded, "srtp init failed")
+			_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+				Type:   "state",
+				State:  callStateEnded,
+				Reason: "srtp init failed",
+			})
+			return
+		}
+		sessions.SetSRTP(sessionID, true, localSDES, srtpPipeline)
+	}
+
+	_ = sessions.SetCallState(sessionID, callStateConnected, "")
+	_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+		Type:  "state",
+		State: callStateConnected,
+	})
+	logger.Info(
+		"sip call connected",
+		"session_id", sessionID,
+		"call_id", result.CallID,
+		"remote_rtp_ip", result.RemoteSDP.RemoteIP,
+		"remote_rtp_port", result.RemoteSDP.RemotePort,
+	)
+}
+
+func wsWriteLoop(logger *slog.Logger, conn *wsConn, sessions *session.Manager, sessionID string) {
 	for {
+		snap, ok := sessions.Snapshot(sessionID)
+		if !ok {
+			return
+		}
+
+		ctx := snap.Pipelines.Lifecycle.Ctx
 		select {
 		case <-ctx.Done():
 			return
-		case signal, ok := <-s.Pipelines.SignalOut:
+		case signal, ok := <-snap.Pipelines.SignalOut:
 			if !ok {
 				return
 			}
 			if err := conn.WriteText(signal); err != nil {
-				logger.Info("ws write (signal) failed", "session_id", s.SessionID, "error", err)
+				logger.Info("ws write (signal) failed", "session_id", sessionID, "error", err)
+				sessions.Delete(sessionID)
 				return
 			}
-		case pcm, ok := <-s.Pipelines.Downlink.BrowserPCMOut:
+		case pcm, ok := <-snap.Pipelines.Downlink.BrowserPCMOut:
 			if !ok {
 				return
 			}
 			if err := conn.WriteBinary(pcm); err != nil {
-				logger.Info("ws write (audio) failed", "session_id", s.SessionID, "error", err)
+				logger.Info("ws write (audio) failed", "session_id", sessionID, "error", err)
+				sessions.Delete(sessionID)
 				return
 			}
 		}
 	}
 }
 
-func uplinkLoop(logger *slog.Logger, s *session.Session) {
-	ctx := s.Pipelines.Lifecycle.Ctx
+func uplinkLoop(logger *slog.Logger, sessions *session.Manager, sessionID string) {
 	for {
-		select {
-		case <-ctx.Done():
+		snap, ok := sessions.Snapshot(sessionID)
+		if !ok {
 			return
-		case frame := <-s.Pipelines.Uplink.BrowserPCMIn:
-			// TODO: encode PCM -> negotiated RTP payload and packetize.
-			if s.Media.RTPSocket != nil && s.Media.RemoteRTP.Port > 0 {
-				remoteIP := net.ParseIP(s.Media.RemoteRTP.IP)
-				if remoteIP != nil {
-					_, err := s.Media.RTPSocket.WriteToUDP(frame, &net.UDPAddr{
-						IP:   remoteIP,
-						Port: s.Media.RemoteRTP.Port,
-					})
-					if err != nil {
-						logger.Warn("rtp send failed", "session_id", s.SessionID, "error", err)
-					}
+		}
+		select {
+		case <-snap.Pipelines.Lifecycle.Ctx.Done():
+			return
+		case frame := <-snap.Pipelines.Uplink.BrowserPCMIn:
+			if len(frame) != pcmFrameBytes {
+				continue
+			}
+			if snap.CallState != callStateConnected || snap.Muted {
+				continue
+			}
+			if snap.Media.Encoder == nil || snap.Media.RTP == nil || snap.Media.RTPSocket == nil {
+				continue
+			}
+			encoded, err := snap.Media.Encoder.EncodePCM(frame)
+			if err != nil {
+				logger.Warn("pcm encode failed", "session_id", sessionID, "error", err)
+				continue
+			}
+			packet, err := snap.Media.RTP.Packetize(encoded)
+			if err != nil {
+				logger.Warn("rtp packetize failed", "session_id", sessionID, "error", err)
+				continue
+			}
+			if snap.Media.SRTPEnabled && snap.Media.SRTP != nil && snap.Media.SRTP.Send != nil {
+				h, err := media.PeekRTPHeader(packet)
+				if err == nil {
+					packet, err = snap.Media.SRTP.Send.EncryptRTP(nil, packet, &h)
+				}
+				if err != nil {
+					logger.Warn("srtp encrypt failed", "session_id", sessionID, "error", err)
+					continue
 				}
 			}
 
-			// Local loopback keeps FE testable until SIP/RTP bridge is wired.
-			enqueueDropOldest(s.Pipelines.Downlink.InboundRTP, frame)
+			if snap.Media.RemoteRTP.Port == 0 {
+				continue
+			}
+			remoteIP := net.ParseIP(snap.Media.RemoteRTP.IP)
+			if remoteIP == nil {
+				continue
+			}
+			_, err = snap.Media.RTPSocket.WriteToUDP(packet, &net.UDPAddr{
+				IP:   remoteIP,
+				Port: snap.Media.RemoteRTP.Port,
+			})
+			if err != nil {
+				logger.Warn("rtp send failed", "session_id", sessionID, "error", err)
+			}
 		}
 	}
 }
 
-func downlinkLoop(logger *slog.Logger, s *session.Session) {
-	ctx := s.Pipelines.Lifecycle.Ctx
+func downlinkLoop(logger *slog.Logger, sessions *session.Manager, sessionID string) {
 	for {
-		select {
-		case <-ctx.Done():
+		snap, ok := sessions.Snapshot(sessionID)
+		if !ok {
 			return
-		case payload := <-s.Pipelines.Downlink.InboundRTP:
-			// TODO: depacketize and decode RTP payload -> PCM16.
-			enqueueDropOldest(s.Pipelines.Downlink.BrowserPCMOut, payload)
+		}
+		select {
+		case <-snap.Pipelines.Lifecycle.Ctx.Done():
+			return
+		case payload := <-snap.Pipelines.Downlink.InboundRTP:
+			if snap.CallState != callStateConnected {
+				continue
+			}
+			packetBytes := payload
+			if snap.Media.SRTPEnabled && snap.Media.SRTP != nil && snap.Media.SRTP.Recv != nil {
+				h, err := media.PeekRTPHeader(packetBytes)
+				if err != nil {
+					continue
+				}
+				packetBytes, err = snap.Media.SRTP.Recv.DecryptRTP(nil, packetBytes, &h)
+				if err != nil {
+					continue
+				}
+			}
+
+			if snap.Media.RTP == nil || snap.Media.Decoder == nil {
+				continue
+			}
+			packet, err := snap.Media.RTP.Depacketize(packetBytes)
+			if err != nil {
+				continue
+			}
+			pcm, err := snap.Media.Decoder.DecodeToPCM(packet.Payload)
+			if err != nil {
+				continue
+			}
+			if len(pcm) != pcmFrameBytes {
+				continue
+			}
+			enqueueDropOldest(snap.Pipelines.Downlink.BrowserPCMOut, pcm)
 		}
 	}
 }
 
-func rtpReadLoop(logger *slog.Logger, s *session.Session) {
-	ctx := s.Pipelines.Lifecycle.Ctx
-	buf := make([]byte, 2048)
+func rtpReadLoop(logger *slog.Logger, sessions *session.Manager, sessionID string) {
+	buf := make([]byte, 4096)
 	for {
-		_ = s.Media.RTPSocket.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		n, _, err := s.Media.RTPSocket.ReadFromUDP(buf)
+		snap, ok := sessions.Snapshot(sessionID)
+		if !ok {
+			return
+		}
+		if snap.Media.RTPSocket == nil {
+			select {
+			case <-snap.Pipelines.Lifecycle.Ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+				continue
+			}
+		}
+
+		_ = snap.Media.RTPSocket.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, _, err := snap.Media.RTPSocket.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				select {
-				case <-ctx.Done():
+				case <-snap.Pipelines.Lifecycle.Ctx.Done():
 					return
 				default:
 					continue
@@ -354,11 +569,11 @@ func rtpReadLoop(logger *slog.Logger, s *session.Session) {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			logger.Warn("rtp read failed", "session_id", s.SessionID, "error", err)
+			logger.Warn("rtp read failed", "session_id", sessionID, "error", err)
 			continue
 		}
 		payload := append([]byte(nil), buf[:n]...)
-		enqueueDropOldest(s.Pipelines.Downlink.InboundRTP, payload)
+		enqueueDropOldest(snap.Pipelines.Downlink.InboundRTP, payload)
 	}
 }
 
@@ -375,7 +590,6 @@ func allocateLocalRTP(localIP string) (*net.UDPConn, session.RTPEndpoint, error)
 	addr := &net.UDPAddr{IP: parseIP, Port: 0}
 	sock, err := net.ListenUDP("udp", addr)
 	if err != nil {
-		// Fallback to wildcard bind if the requested IP is not bindable on this host.
 		addr = &net.UDPAddr{Port: 0}
 		sock, err = net.ListenUDP("udp", addr)
 		if err != nil {
@@ -417,6 +631,10 @@ func normalizeConfig(cfg *session.SessionConfig) error {
 	if strings.TrimSpace(cfg.SIP.ServerIP) == "" {
 		return errors.New("sip.server_ip is required")
 	}
+	cfg.SIP.FromNumber = strings.TrimSpace(cfg.SIP.FromNumber)
+	if !e164Pattern.MatchString(cfg.SIP.FromNumber) {
+		return errors.New("sip.from_number must be E.164")
+	}
 
 	if cfg.Media.PtimeMS == 0 {
 		cfg.Media.PtimeMS = 20
@@ -424,7 +642,6 @@ func normalizeConfig(cfg *session.SessionConfig) error {
 	if cfg.Media.PtimeMS != 20 {
 		return errors.New("media.ptime_ms must be 20")
 	}
-
 	if cfg.Media.DTMFPayloadType == 0 {
 		cfg.Media.DTMFPayloadType = 101
 	}
@@ -443,6 +660,20 @@ func normalizeConfig(cfg *session.SessionConfig) error {
 	if len(cfg.Media.Codecs) == 0 {
 		cfg.Media.Codecs = []string{"pcmu", "pcma"}
 	}
+	validatedCodecs := make([]string, 0, len(cfg.Media.Codecs))
+	seen := map[string]bool{}
+	for _, c := range cfg.Media.Codecs {
+		cc := strings.ToLower(strings.TrimSpace(c))
+		if seen[cc] {
+			continue
+		}
+		if _, err := media.ParseCodec(cc); err != nil {
+			return fmt.Errorf("unsupported media codec: %s", c)
+		}
+		seen[cc] = true
+		validatedCodecs = append(validatedCodecs, cc)
+	}
+	cfg.Media.Codecs = validatedCodecs
 
 	cfg.SIP.LocalIP = strings.TrimSpace(cfg.SIP.LocalIP)
 	cfg.Media.LocalIP = strings.TrimSpace(cfg.Media.LocalIP)
@@ -463,15 +694,58 @@ func normalizeConfig(cfg *session.SessionConfig) error {
 	return nil
 }
 
-func enqueueSignal(ch chan []byte, message any) {
+func buildSIPTLSConfig(cfg session.SessionConfig) (*tls.Config, error) {
+	if !strings.EqualFold(cfg.SIP.Transport, "tls") {
+		return nil, nil
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+		CipherSuites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+		},
+		ServerName: cfg.SIP.ServerIP,
+	}
+
+	if strings.TrimSpace(cfg.TLS.CACertPEM) != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(cfg.TLS.CACertPEM)) {
+			return nil, errors.New("failed to parse CA certificate PEM")
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	if cfg.TLS.UseMTLS {
+		cert, err := tls.X509KeyPair([]byte(cfg.TLS.ClientCertPEM), []byte(cfg.TLS.ClientKeyPEM))
+		if err != nil {
+			return nil, fmt.Errorf("invalid client cert/key pair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+	return tlsCfg, nil
+}
+
+func enqueueSignal(ctx context.Context, ch chan []byte, message any) error {
 	data, err := json.Marshal(message)
 	if err != nil {
-		return
+		return err
 	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
 	select {
 	case ch <- data:
-	default:
-		// Signaling should normally be lossless. If the queue is saturated, drop newest to avoid deadlock.
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errors.New("signaling queue backpressure")
 	}
 }
 
@@ -496,14 +770,6 @@ func enqueueDropOldest(ch chan []byte, payload []byte) {
 		default:
 		}
 	}
-}
-
-func generateCallID(sessionID string) string {
-	short := sessionID
-	if len(short) > 8 {
-		short = short[:8]
-	}
-	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), short)
 }
 
 type remoteInfo struct {

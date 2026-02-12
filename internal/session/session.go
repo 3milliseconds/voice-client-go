@@ -60,13 +60,18 @@ type SIPState struct {
 }
 
 type MediaState struct {
-	LocalRTP  RTPEndpoint
-	RemoteRTP RTPEndpoint
-	RTPSocket *net.UDPConn
-	Encoder   media.Encoder
-	Decoder   media.Decoder
-	RTP       *media.RTPPipeline
-	SRTP      *media.SRTPPipeline
+	LocalRTP        RTPEndpoint
+	RemoteRTP       RTPEndpoint
+	RTPSocket       *net.UDPConn
+	Codec           media.Codec
+	PayloadType     uint8
+	DTMFPayloadType uint8
+	SRTPEnabled     bool
+	LocalSDES       *media.SDESKeys
+	Encoder         media.Encoder
+	Decoder         media.Decoder
+	RTP             *media.RTPPipeline
+	SRTP            *media.SRTPPipeline
 }
 
 type SessionPipelines struct {
@@ -186,6 +191,38 @@ func (m *Manager) SetRemoteRTP(sessionID string, endpoint RTPEndpoint) bool {
 func (m *Manager) SetSIPClient(sessionID string, client *sip.Client) bool {
 	return m.Update(sessionID, func(s *Session) {
 		s.SIP.Client = client
+	})
+}
+
+func (m *Manager) SetMediaStack(
+	sessionID string,
+	codec media.Codec,
+	payloadType uint8,
+	dtmfPayloadType uint8,
+	encoder media.Encoder,
+	decoder media.Decoder,
+	rtp *media.RTPPipeline,
+) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.Media.Codec = codec
+		s.Media.PayloadType = payloadType
+		s.Media.DTMFPayloadType = dtmfPayloadType
+		s.Media.Encoder = encoder
+		s.Media.Decoder = decoder
+		s.Media.RTP = rtp
+	})
+}
+
+func (m *Manager) SetSRTP(
+	sessionID string,
+	enabled bool,
+	localKeys *media.SDESKeys,
+	srtp *media.SRTPPipeline,
+) bool {
+	return m.Update(sessionID, func(s *Session) {
+		s.Media.SRTPEnabled = enabled
+		s.Media.LocalSDES = localKeys
+		s.Media.SRTP = srtp
 	})
 }
 

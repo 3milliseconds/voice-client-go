@@ -89,8 +89,9 @@
   /** IDs of all form fields we want to persist. */
   const PERSISTED_FIELDS = [
     'server-ip', 'server-port', 'transport', 'local-ip', 'from-number',
-    'use-mtls', 'ca-cert', 'client-cert', 'client-key', 'srtp-mode',
+    'use-mtls', 'srtp-mode',
   ];
+  const SENSITIVE_FIELDS = ['ca-cert', 'client-cert', 'client-key'];
 
   function saveConfigToStorage() {
     const data = {};
@@ -106,6 +107,16 @@
     let data;
     try { data = JSON.parse(localStorage.getItem(CONFIG_STORAGE_KEY)); } catch (_) { return; }
     if (!data) return;
+    let scrubbed = false;
+    for (const id of SENSITIVE_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(data, id)) {
+        delete data[id];
+        scrubbed = true;
+      }
+    }
+    if (scrubbed) {
+      try { localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(data)); } catch (_) { /* quota */ }
+    }
     for (const id of PERSISTED_FIELDS) {
       if (!(id in data)) continue;
       const el = document.getElementById(id);
@@ -228,12 +239,16 @@
       showError('WebSocket connection error');
     };
 
-    state.ws.onclose = () => {
+    state.ws.onclose = (event) => {
+      const wasConnected = state.connected;
       state.connected = false;
       state.callState = 'idle';
       state.muted = false;
       teardownAudio();
       updateUI();
+      if (!wasConnected && event.code !== 1000) {
+        showError(event.reason || 'Connection closed before setup completed');
+      }
     };
   }
 
