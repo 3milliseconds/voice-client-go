@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Browser-based SIP voice client with WebSocket signaling and AudioWorklet media">
+  <title>Voice Client</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+  <div id="app">
+    <!-- Header -->
+    <header class="app-header">
+      <h1>Voice Client</h1>
+      <span id="session-badge" class="session-badge"></span>
+    </header>
+
+    <!-- ═══ Config Section ═══ -->
+    <section id="config-section">
+      <!-- SIP Settings -->
+      <div class="panel">
+        <div class="panel-title">SIP Settings</div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="server-ip">Server IP</label>
+            <input id="server-ip" type="text" placeholder="208.69.29.54">
+          </div>
+          <div class="field">
+            <label for="server-port">Port</label>
+            <input id="server-port" type="number" placeholder="5061">
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="transport">Transport</label>
+            <select id="transport">
+              <option value="tls">TLS (TCP 5061)</option>
+              <option value="udp">UDP (5060)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="local-ip">Local IP</label>
+            <input id="local-ip" type="text" placeholder="127.0.0.1">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="from-number">From Number (E.164)</label>
+          <input id="from-number" type="tel" placeholder="+15512041686">
+        </div>
+      </div>
+
+      <!-- TLS / mTLS Settings -->
+      <div id="tls-settings" class="panel">
+        <div class="panel-title">TLS / mTLS</div>
+
+        <div class="toggle-row">
+          <label for="use-mtls">Enable mTLS</label>
+          <label class="toggle">
+            <input id="use-mtls" type="checkbox">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div id="mtls-fields">
+          <div class="field">
+            <label for="ca-cert">CA Certificate (PEM)</label>
+            <div class="file-field">
+              <textarea id="ca-cert" rows="3" placeholder="-----BEGIN CERTIFICATE-----&#10;..."></textarea>
+              <label class="btn btn-ghost btn-file" for="ca-cert-file">Load File
+                <input id="ca-cert-file" type="file" accept=".pem,.crt,.cer,.cert" data-target="ca-cert" hidden>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="client-cert">Client Certificate (PEM)</label>
+            <div class="file-field">
+              <textarea id="client-cert" rows="3" placeholder="-----BEGIN CERTIFICATE-----&#10;..."></textarea>
+              <label class="btn btn-ghost btn-file" for="client-cert-file">Load File
+                <input id="client-cert-file" type="file" accept=".pem,.crt,.cer,.cert" data-target="client-cert" hidden>
+              </label>
+            </div>
+          </div>
+          <div class="field">
+            <label for="client-key">Client Key (PEM)</label>
+            <div class="file-field">
+              <textarea id="client-key" rows="3" placeholder="-----BEGIN PRIVATE KEY-----&#10;..."></textarea>
+              <label class="btn btn-ghost btn-file" for="client-key-file">Load File
+                <input id="client-key-file" type="file" accept=".pem,.key" data-target="client-key" hidden>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Media Settings -->
+      <div class="panel">
+        <div class="panel-title">Media</div>
+        <div class="field">
+          <label for="srtp-mode">SRTP Mode</label>
+          <select id="srtp-mode">
+            <option value="mandatory">Mandatory (SDES)</option>
+            <option value="disabled">Disabled (plain RTP)</option>
+          </select>
+        </div>
+      </div>
+
+      <button id="connect-btn" class="btn btn-primary btn-block" type="button">Connect</button>
+    </section>
+
+    <!-- ═══ Call Section ═══ -->
+    <section id="call-section" hidden>
+      <!-- Error Toast -->
+      <div id="error-toast" class="error-toast">
+        <span id="error-message"></span>
+        <button class="dismiss" id="error-dismiss">&times;</button>
+      </div>
+
+      <!-- Status Bar -->
+      <div class="status-bar">
+        <span id="status-dot" class="status-dot idle"></span>
+        <span id="status-label" class="status-label">Idle</span>
+        <span id="status-reason" class="status-reason"></span>
+      </div>
+
+      <!-- Dial -->
+      <div class="dial-row">
+        <input id="dial-number" type="tel" placeholder="+18005551234">
+        <button id="call-btn" class="btn btn-success" type="button">Call</button>
+      </div>
+
+      <!-- Call Controls -->
+      <div class="call-controls">
+        <button id="hangup-btn" class="btn btn-danger" type="button" disabled>Hangup</button>
+        <button id="mute-btn" class="btn btn-ghost" type="button">Mute</button>
+      </div>
+
+      <div class="section-divider"></div>
+
+      <!-- DTMF Keypad -->
+      <div class="dtmf-keypad" id="dtmf-keypad">
+        <button class="dtmf-btn" data-digit="1"><span>1</span></button>
+        <button class="dtmf-btn" data-digit="2"><span>2</span><span class="sub">ABC</span></button>
+        <button class="dtmf-btn" data-digit="3"><span>3</span><span class="sub">DEF</span></button>
+        <button class="dtmf-btn" data-digit="4"><span>4</span><span class="sub">GHI</span></button>
+        <button class="dtmf-btn" data-digit="5"><span>5</span><span class="sub">JKL</span></button>
+        <button class="dtmf-btn" data-digit="6"><span>6</span><span class="sub">MNO</span></button>
+        <button class="dtmf-btn" data-digit="7"><span>7</span><span class="sub">PQRS</span></button>
+        <button class="dtmf-btn" data-digit="8"><span>8</span><span class="sub">TUV</span></button>
+        <button class="dtmf-btn" data-digit="9"><span>9</span><span class="sub">WXYZ</span></button>
+        <button class="dtmf-btn" data-digit="*"><span>*</span></button>
+        <button class="dtmf-btn" data-digit="0"><span>0</span><span class="sub">+</span></button>
+        <button class="dtmf-btn" data-digit="#"><span>#</span></button>
+      </div>
+
+      <div class="section-divider"></div>
+
+      <!-- Disconnect -->
+      <button id="disconnect-btn" class="btn btn-ghost btn-block" type="button"
+        style="width:100%;margin-top:0.5rem;">Disconnect</button>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+
+</html>
