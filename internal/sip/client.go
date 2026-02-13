@@ -158,11 +158,16 @@ func (c *Client) Invite(ctx context.Context, number string, localSDP string) (In
 			User: c.Config.FromNumber,
 			Host: c.Config.LocalIP,
 		},
+		Params: sips.NewParams(),
 	}
+	from.Params.Add("tag", fmt.Sprintf("%d", time.Now().UnixNano()))
 	to := &sips.ToHeader{Address: recipient}
 	contentType := sips.ContentTypeHeader("application/sdp")
+	supported := sips.NewHeader("Supported", "timer")
+	sessionExpires := sips.NewHeader("Session-Expires", "1800")
+	minSE := sips.NewHeader("Min-SE", "1800")
 
-	dlg, err := cache.Invite(ctx, recipient, []byte(localSDP), from, to, &contentType)
+	dlg, err := cache.Invite(ctx, recipient, []byte(localSDP), from, to, &contentType, supported, sessionExpires, minSE)
 	if err != nil {
 		return InviteResult{}, err
 	}

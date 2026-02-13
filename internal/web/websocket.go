@@ -26,6 +26,12 @@ const (
 	callStateEnded     = "ended"
 
 	pcmFrameBytes = 320
+
+	// Go does not expose some legacy RSA constants in all distributions.
+	// Keep explicit IANA IDs for the required interoperability profile.
+	tlsRSAWithAES128CBCSHA    uint16 = 0x002f
+	tlsRSAWithAES128CBCSHA256 uint16 = 0x003c
+	tlsRSAWithAES256CBCSHA256 uint16 = 0x003d
 )
 
 var (
@@ -204,7 +210,12 @@ func handleConnect(
 	}
 	sessions.SetLocalRTP(msg.SessionID, endpoint, sock)
 
-	codec, _ := media.ParseCodec(msg.Config.Media.Codecs[0])
+	codecPrefs, err := parseConfiguredCodecs(msg.Config.Media.Codecs)
+	if err != nil {
+		sessions.Delete(msg.SessionID)
+		return nil, err
+	}
+	codec := codecPrefs[0]
 	payloadType, _ := media.PayloadTypeForCodec(codec)
 	g711, _ := media.NewG711Codec(codec)
 	rtpPipeline := media.NewRTPPipeline(endpoint.IP, endpoint.Port, payloadType)
@@ -296,10 +307,13 @@ func handleSignaling(logger *slog.Logger, sessions *session.Manager, s *session.
 		})
 
 	case "dtmf":
-		if msg.Digit == "" {
+		digit := strings.TrimSpace(msg.Digit)
+		if digit == "" {
 			return errors.New("dtmf digit is required")
 		}
-		logger.Info("dtmf received", "session_id", s.SessionID, "digit", msg.Digit)
+		if err := sendDTMF(logger, sessions, s.SessionID, digit); err != nil {
+			return err
+		}
 		return nil
 
 	case "mute":
@@ -316,10 +330,21 @@ func placeCall(logger *slog.Logger, sessions *session.Manager, sessionID, number
 		return
 	}
 
+	codecPrefs, err := parseConfiguredCodecs(snap.Config.Media.Codecs)
+	if err != nil {
+		_ = sessions.SetCallState(sessionID, callStateEnded, err.Error())
+		_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: err.Error(),
+		})
+		return
+	}
+
 	offer, localSDES, err := sip.BuildOffer(
 		snap.Config.Media.LocalIP,
 		snap.Media.LocalRTP.Port,
-		snap.Media.Codec,
+		codecPrefs,
 		snap.Config.Media.SRTPMode,
 	)
 	if err != nil {
@@ -349,6 +374,27 @@ func placeCall(logger *slog.Logger, sessions *session.Manager, sessionID, number
 		return
 	}
 
+	if !codecAllowed(result.RemoteSDP.Codec, codecPrefs) {
+		reason := fmt.Sprintf("remote selected unsupported codec: %s", result.RemoteSDP.Codec)
+		_ = sessions.SetCallState(sessionID, callStateEnded, reason)
+		_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: reason,
+		})
+		return
+	}
+	negotiatedCodec, err := media.NewG711Codec(result.RemoteSDP.Codec)
+	if err != nil {
+		_ = sessions.SetCallState(sessionID, callStateEnded, err.Error())
+		_ = enqueueSignal(snap.Pipelines.Lifecycle.Ctx, snap.Pipelines.SignalOut, stateMessage{
+			Type:   "state",
+			State:  callStateEnded,
+			Reason: err.Error(),
+		})
+		return
+	}
+
 	sessions.SetCallID(sessionID, result.CallID)
 	_ = sessions.BindCallID(sessionID, result.CallID)
 
@@ -361,6 +407,8 @@ func placeCall(logger *slog.Logger, sessions *session.Manager, sessionID, number
 		ss.Media.PayloadType = result.RemoteSDP.PayloadType
 		ss.Media.DTMFPayloadType = result.RemoteSDP.DTMFPayloadType
 		ss.Media.Codec = result.RemoteSDP.Codec
+		ss.Media.Encoder = negotiatedCodec
+		ss.Media.Decoder = negotiatedCodec
 		if ss.Media.RTP != nil {
 			ss.Media.RTP.PayloadType = result.RemoteSDP.PayloadType
 			ss.Media.RTP.SetRemote(result.RemoteSDP.RemoteIP, result.RemoteSDP.RemotePort)
@@ -402,6 +450,75 @@ func placeCall(logger *slog.Logger, sessions *session.Manager, sessionID, number
 		"remote_rtp_ip", result.RemoteSDP.RemoteIP,
 		"remote_rtp_port", result.RemoteSDP.RemotePort,
 	)
+}
+
+func sendDTMF(logger *slog.Logger, sessions *session.Manager, sessionID, digit string) error {
+	event, err := media.ParseDTMFDigit(digit)
+	if err != nil {
+		return err
+	}
+
+	snap, ok := sessions.Snapshot(sessionID)
+	if !ok {
+		return errors.New("session disappeared")
+	}
+	if snap.CallState != callStateConnected {
+		return errors.New("call is not connected")
+	}
+	if snap.Media.RTP == nil || snap.Media.RTPSocket == nil {
+		return errors.New("media pipeline unavailable")
+	}
+	if snap.Media.RemoteRTP.Port == 0 || strings.TrimSpace(snap.Media.RemoteRTP.IP) == "" {
+		return errors.New("remote RTP endpoint unavailable")
+	}
+	remoteIP := net.ParseIP(snap.Media.RemoteRTP.IP)
+	if remoteIP == nil {
+		return errors.New("invalid remote RTP IP")
+	}
+
+	sendEvent := func(duration uint16, end bool, marker bool, ts uint32) error {
+		payload := media.BuildRFC2833Payload(event, 10, end, duration)
+		packet, err := snap.Media.RTP.PacketizeEvent(payload, snap.Media.DTMFPayloadType, marker, ts)
+		if err != nil {
+			return err
+		}
+		if snap.Media.SRTPEnabled && snap.Media.SRTP != nil && snap.Media.SRTP.Send != nil {
+			h, err := media.PeekRTPHeader(packet)
+			if err != nil {
+				return err
+			}
+			packet, err = snap.Media.SRTP.Send.EncryptRTP(nil, packet, &h)
+			if err != nil {
+				return err
+			}
+		}
+		_, err = snap.Media.RTPSocket.WriteToUDP(packet, &net.UDPAddr{
+			IP:   remoteIP,
+			Port: snap.Media.RemoteRTP.Port,
+		})
+		return err
+	}
+
+	startTS := snap.Media.RTP.CurrentTimestamp()
+	if err := sendEvent(160, false, true, startTS); err != nil {
+		return err
+	}
+	if err := sendEvent(320, false, false, startTS); err != nil {
+		return err
+	}
+	if err := sendEvent(480, true, false, startTS); err != nil {
+		return err
+	}
+	// Repeat the final end packet to improve interoperability.
+	if err := sendEvent(480, true, false, startTS); err != nil {
+		return err
+	}
+	if err := sendEvent(480, true, false, startTS); err != nil {
+		return err
+	}
+
+	logger.Info("dtmf sent", "session_id", sessionID, "digit", digit, "event", event)
+	return nil
 }
 
 func wsWriteLoop(logger *slog.Logger, conn *wsConn, sessions *session.Manager, sessionID string) {
@@ -694,6 +811,38 @@ func normalizeConfig(cfg *session.SessionConfig) error {
 	return nil
 }
 
+func parseConfiguredCodecs(raw []string) ([]media.Codec, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("media.codecs must include at least one codec")
+	}
+	out := make([]media.Codec, 0, len(raw))
+	seen := map[media.Codec]bool{}
+	for _, c := range raw {
+		codec, err := media.ParseCodec(c)
+		if err != nil {
+			return nil, fmt.Errorf("unsupported media codec: %s", c)
+		}
+		if seen[codec] {
+			continue
+		}
+		seen[codec] = true
+		out = append(out, codec)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("media.codecs must include at least one codec")
+	}
+	return out, nil
+}
+
+func codecAllowed(codec media.Codec, allowed []media.Codec) bool {
+	for _, c := range allowed {
+		if c == codec {
+			return true
+		}
+	}
+	return false
+}
+
 func buildSIPTLSConfig(cfg session.SessionConfig) (*tls.Config, error) {
 	if !strings.EqualFold(cfg.SIP.Transport, "tls") {
 		return nil, nil
@@ -703,12 +852,11 @@ func buildSIPTLSConfig(cfg session.SessionConfig) (*tls.Config, error) {
 		MinVersion: tls.VersionTLS12,
 		MaxVersion: tls.VersionTLS12,
 		CipherSuites: []uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tlsRSAWithAES256CBCSHA256,
+			tlsRSAWithAES128CBCSHA256,
+			tlsRSAWithAES128CBCSHA,
 			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
 		},
 		ServerName: cfg.SIP.ServerIP,
 	}

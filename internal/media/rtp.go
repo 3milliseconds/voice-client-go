@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/pion/rtp"
@@ -11,6 +12,7 @@ import (
 
 // RTPPipeline is a placeholder for RTP packetization/depacketization.
 type RTPPipeline struct {
+	mu            sync.Mutex
 	LocalIP       string
 	LocalPort     int
 	RemoteIP      string
@@ -41,15 +43,33 @@ func (p *RTPPipeline) SetRemote(remoteIP string, remotePort int) {
 }
 
 func (p *RTPPipeline) Packetize(payload []byte) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.packetizeLocked(payload, p.PayloadType, false, p.Timestamp, true)
+}
+
+func (p *RTPPipeline) PacketizeEvent(payload []byte, payloadType uint8, marker bool, timestamp uint32) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.packetizeLocked(payload, payloadType, marker, timestamp, false)
+}
+
+func (p *RTPPipeline) CurrentTimestamp() uint32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.Timestamp
+}
+
+func (p *RTPPipeline) packetizeLocked(payload []byte, payloadType uint8, marker bool, timestamp uint32, advanceTimestamp bool) ([]byte, error) {
 	packet := &rtp.Packet{
 		Header: rtp.Header{
 			Version:        2,
 			Padding:        false,
 			Extension:      false,
-			Marker:         false,
-			PayloadType:    p.PayloadType,
+			Marker:         marker,
+			PayloadType:    payloadType,
 			SequenceNumber: p.Sequence,
-			Timestamp:      p.Timestamp,
+			Timestamp:      timestamp,
 			SSRC:           p.SSRC,
 		},
 		Payload: payload,
@@ -59,7 +79,9 @@ func (p *RTPPipeline) Packetize(payload []byte) ([]byte, error) {
 		return nil, err
 	}
 	p.Sequence++
-	p.Timestamp += p.SamplesPerPkt
+	if advanceTimestamp {
+		p.Timestamp += p.SamplesPerPkt
+	}
 	return raw, nil
 }
 

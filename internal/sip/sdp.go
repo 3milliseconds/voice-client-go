@@ -20,10 +20,9 @@ type SDPMedia struct {
 	RemoteSDES      *media.SDESKeys
 }
 
-func BuildOffer(localIP string, localPort int, codec media.Codec, srtpMode string) (string, *media.SDESKeys, error) {
-	pt, err := media.PayloadTypeForCodec(codec)
-	if err != nil {
-		return "", nil, err
+func BuildOffer(localIP string, localPort int, codecs []media.Codec, srtpMode string) (string, *media.SDESKeys, error) {
+	if len(codecs) == 0 {
+		return "", nil, errors.New("at least one codec is required")
 	}
 
 	builder := strings.Builder{}
@@ -37,11 +36,32 @@ func BuildOffer(localIP string, localPort int, codec media.Codec, srtpMode strin
 	if strings.EqualFold(srtpMode, "mandatory") {
 		transport = "RTP/SAVP"
 	}
-	builder.WriteString(fmt.Sprintf("m=audio %d %s %d 101\r\n", localPort, transport, pt))
-	if codec == media.CodecPCMU {
-		builder.WriteString("a=rtpmap:0 PCMU/8000\r\n")
-	} else {
-		builder.WriteString("a=rtpmap:8 PCMA/8000\r\n")
+
+	seen := make(map[media.Codec]bool, len(codecs))
+	payloads := make([]string, 0, len(codecs)+1)
+	rtpmapLines := make([]string, 0, len(codecs)+1)
+	for _, codec := range codecs {
+		if seen[codec] {
+			continue
+		}
+		pt, err := media.PayloadTypeForCodec(codec)
+		if err != nil {
+			return "", nil, err
+		}
+		seen[codec] = true
+		payloads = append(payloads, strconv.Itoa(int(pt)))
+		switch codec {
+		case media.CodecPCMU:
+			rtpmapLines = append(rtpmapLines, "a=rtpmap:0 PCMU/8000\r\n")
+		case media.CodecPCMA:
+			rtpmapLines = append(rtpmapLines, "a=rtpmap:8 PCMA/8000\r\n")
+		}
+	}
+	payloads = append(payloads, "101")
+
+	builder.WriteString(fmt.Sprintf("m=audio %d %s %s\r\n", localPort, transport, strings.Join(payloads, " ")))
+	for _, line := range rtpmapLines {
+		builder.WriteString(line)
 	}
 	builder.WriteString("a=rtpmap:101 telephone-event/8000\r\n")
 	builder.WriteString("a=fmtp:101 0-15\r\n")
