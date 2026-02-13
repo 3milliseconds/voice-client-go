@@ -11,7 +11,7 @@
 
   // ── State ──────────────────────────────────────────────────────────
   const state = {
-    sessionId: localStorage.getItem('sessionId') || crypto.randomUUID(),
+    sessionId: crypto.randomUUID(),
     ws: null,
     audioContext: null,
     audioWorklet: null,
@@ -23,9 +23,6 @@
     rxLevel: 0,
     meterTimer: null,
   };
-
-  // Persist session ID across reloads.
-  localStorage.setItem('sessionId', state.sessionId);
 
   // ── DOM References ─────────────────────────────────────────────────
   const $ = (id) => document.getElementById(id);
