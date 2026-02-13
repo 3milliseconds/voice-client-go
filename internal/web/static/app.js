@@ -19,6 +19,9 @@
     connected: false,
     callState: 'idle', // idle | ringing | connected | ended
     muted: false,
+    micLevel: 0,
+    rxLevel: 0,
+    meterTimer: null,
   };
 
   // Persist session ID across reloads.
@@ -57,6 +60,8 @@
     muteBtn: $('mute-btn'),
     dtmfKeypad: $('dtmf-keypad'),
     disconnectBtn: $('disconnect-btn'),
+    meterMic: $('meter-mic'),
+    meterRx: $('meter-rx'),
 
     // Error
     errorToast: $('error-toast'),
@@ -82,6 +87,45 @@
     els.errorToast.classList.remove('visible');
   }
 
+  function clamp01(value) {
+    return Math.max(0, Math.min(1, value));
+  }
+
+  function pcmLevel(arrayBuffer) {
+    const pcm = new Int16Array(arrayBuffer);
+    if (pcm.length === 0) return 0;
+    let sumSq = 0;
+    for (let i = 0; i < pcm.length; i++) {
+      const s = pcm[i] / 32768;
+      sumSq += s * s;
+    }
+    return clamp01(Math.sqrt(sumSq / pcm.length));
+  }
+
+  function renderLevels() {
+    if (els.meterMic) els.meterMic.style.width = `${Math.round(clamp01(state.micLevel) * 100)}%`;
+    if (els.meterRx) els.meterRx.style.width = `${Math.round(clamp01(state.rxLevel) * 100)}%`;
+  }
+
+  function startLevelMeter() {
+    if (state.meterTimer) return;
+    state.meterTimer = setInterval(() => {
+      state.micLevel *= 0.82;
+      state.rxLevel *= 0.82;
+      renderLevels();
+    }, 80);
+  }
+
+  function stopLevelMeter() {
+    if (state.meterTimer) {
+      clearInterval(state.meterTimer);
+      state.meterTimer = null;
+    }
+    state.micLevel = 0;
+    state.rxLevel = 0;
+    renderLevels();
+  }
+
   // ── Config Persistence (localStorage) ───────────────────────────────
 
   const CONFIG_STORAGE_KEY = 'vc_config';
@@ -91,6 +135,7 @@
     'server-ip', 'server-port', 'transport', 'local-ip', 'from-number',
     'use-mtls', 'srtp-mode',
   ];
+  const DIAL_STORAGE_KEY = 'vc_dial_number';
   const SENSITIVE_FIELDS = ['ca-cert', 'client-cert', 'client-key'];
 
   function saveConfigToStorage() {
@@ -139,6 +184,11 @@
     els.serverPort.value ||= '5061';
     els.localIp.value ||= getDefaultLocalIP();
     els.srtpMode.value ||= 'mandatory';
+    // Restore dial number independently.
+    try {
+      const saved = localStorage.getItem(DIAL_STORAGE_KEY);
+      if (saved) els.dialNumber.value = saved;
+    } catch (_) { /* ignore */ }
   }
 
   function getConfigFromForm() {
@@ -346,16 +396,21 @@
 
       // Worklet posts captured PCM frames to main thread → WebSocket.
       state.audioWorklet.port.onmessage = (event) => {
+        state.micLevel = Math.max(state.micLevel * 0.7, pcmLevel(event.data));
+        renderLevels();
         if (!state.muted && state.callState === 'connected' && state.ws) {
           state.ws.send(event.data); // ArrayBuffer, 320 bytes
         }
       };
+      startLevelMeter();
     } catch (err) {
       showError('Microphone access denied or audio init failed: ' + err.message);
     }
   }
 
   function handleAudioData(arrayBuffer) {
+    state.rxLevel = Math.max(state.rxLevel * 0.7, pcmLevel(arrayBuffer));
+    renderLevels();
     if (state.audioWorklet) {
       state.audioWorklet.port.postMessage(arrayBuffer);
     }
@@ -374,6 +429,7 @@
       state.audioContext.close().catch(() => { });
       state.audioContext = null;
     }
+    stopLevelMeter();
   }
 
   // ── Event Bindings ─────────────────────────────────────────────────
@@ -382,6 +438,7 @@
     applyConfigDefaults();
     syncTransportUI();
     updateUI();
+    renderLevels();
 
     // Transport change → update port & TLS visibility.
     els.transport.addEventListener('change', syncTransportUI);
@@ -407,6 +464,7 @@
         return;
       }
       hideError();
+      try { localStorage.setItem(DIAL_STORAGE_KEY, number); } catch (_) { /* quota */ }
       sendCall(number);
     });
 

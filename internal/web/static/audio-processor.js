@@ -17,6 +17,8 @@ class PCMProcessor extends AudioWorkletProcessor {
 
     // Playback FIFO: queued Int16Array frames received from the main thread.
     this.playbackQueue = [];
+    this.playbackFrame = null;
+    this.playbackIndex = 0;
 
     // Receive playback PCM from main thread.
     this.port.onmessage = (event) => {
@@ -47,11 +49,16 @@ class PCMProcessor extends AudioWorkletProcessor {
     // ── Playback: dequeue int16 frame → float32 output ───────────────
     if (output.length > 0 && output[0].length > 0) {
       const outChannel = output[0];
-      if (this.playbackQueue.length > 0) {
-        const pcm = this.playbackQueue.shift();
-        for (let i = 0; i < outChannel.length && i < pcm.length; i++) {
-          outChannel[i] = pcm[i] / 32768;
+      for (let i = 0; i < outChannel.length; i++) {
+        if (!this.playbackFrame || this.playbackIndex >= this.playbackFrame.length) {
+          this.playbackFrame = this.playbackQueue.length > 0 ? this.playbackQueue.shift() : null;
+          this.playbackIndex = 0;
         }
+        if (!this.playbackFrame) {
+          outChannel[i] = 0;
+          continue;
+        }
+        outChannel[i] = this.playbackFrame[this.playbackIndex++] / 32768;
       }
       // If queue is empty the output stays silent (zero-filled by default).
     }
